@@ -1,11 +1,4 @@
-/**
- * whatsapp-mcp - a read-only MCP server over your own WhatsApp history.
- *
- * OAuth (workers-oauth-provider) fronts /mcp. Approving a client means signing in (see auth.ts); if WhatsApp
- * isn't linked yet, the same flow continues into the pairing screen, so a first connection links the phone and
- * a later one just signs in. Each person's messages live in their own Durable Object, sealed with a key that
- * only their password can produce.
- */
+/** Isolated WhatsApp live reader; session keys only, no conversation database. */
 import './polyfills.js';
 import { OAuthProvider } from '@cloudflare/workers-oauth-provider';
 import type { OAuthHelpers } from '@cloudflare/workers-oauth-provider';
@@ -16,10 +9,6 @@ import { limitsOf } from './limits.js';
 import { notify } from './notify.js';
 import { xHandle } from './ui.js';
 import { APPLE_TOUCH_ICON, FAVICON_32, FAVICON_SVG, SOCIAL_CARD } from './brand.js';
-import { llmsTxt } from './landing.js';
-import { landingPage } from './landing.js';
-import { privacyPage } from './privacy.js';
-import { tosPage } from './tos.js';
 import {
   accountStub, COOKIE_SECONDS, isSingleUser, mintSession, NOT_SET_UP, seatRegistry, serverMode, PAGE_SECONDS, peekPending, readSession, sessionCookie, SESSION_COOKIE,
   loginServiceUrl, redeemLoginCode, signIn, signInWithLogin, startSignIn, takePending, unlockedStub,
@@ -102,10 +91,13 @@ const ownerHandler = {
     const contact = xHandle(env.CONTACT_X);
     const signupLimit = Number(env.SIGNUP_LIMIT) > 0 ? Number(env.SIGNUP_LIMIT) : 0;
 
+    if (path === '/health') return json({service:'whatsapp-pessoal-live',version:'0.1.0',mode:'scoped-ephemeral',configured:single});
+    // Never enable shared signup for this personal installation.
+    if (hosted) return plain('Not available','Personal single-owner deployment only.',503);
     // Someone signed in lands on their dashboard. Everyone else gets the front page.
     if (path === '/') {
       const who = await readSession(env, cookieValue(request, SESSION_COOKIE));
-      return html(who ? pairPage(await mintSession(env, who, PAGE_SECONDS), null) : landingPage(url.origin, hosted, { signupLimit, maxMessages: limitsOf(env).messages, contact }));
+      return html(who ? pairPage(await mintSession(env, who, PAGE_SECONDS), null) : '<html lang="pt-BR"><meta charset="utf-8"><title>WhatsApp pessoal — Live</title><h1>WhatsApp pessoal — Live</h1><p>Leitura sob demanda, limitada a um contato e período. Não há banco de mensagens. O dispositivo pode receber outras conversas temporariamente; elas são descartadas. Histórico integral não é garantido. Credenciais da sessão ficam armazenadas de forma criptografada.</p><p><a href="/setup">Configurar acesso pessoal</a></p><p>MCP: /mcp</p></html>');
     }
     // The logo, and the plain-text page an assistant reads when someone pastes "set this up for me".
     const asset = (body: BodyInit, type: string) => new Response(body, { headers: { 'content-type': type, 'cache-control': 'public, max-age=86400' } });
@@ -113,9 +105,9 @@ const ownerHandler = {
     if (path === '/favicon-32.png' || path === '/favicon.ico') return asset(FAVICON_32, 'image/png');
     if (path === '/apple-touch-icon.png') return asset(APPLE_TOUCH_ICON, 'image/png');
     if (path === '/og.png') return asset(SOCIAL_CARD, 'image/png');
-    if (path === '/llms.txt') return new Response(llmsTxt(url.origin, hosted), { headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'public, max-age=300' } });
-    if (path === '/privacy') return html(privacyPage(env.OPERATOR_NAME, hosted, contact));
-    if (path === '/tos') return html(tosPage(env.OPERATOR_NAME, hosted, contact));
+    if (path === '/llms.txt') return new Response('WhatsApp pessoal Live: status and scoped live read only. No stored message history. Pair only after reviewing privacy limits. Endpoint /mcp.', {headers:{'content-type':'text/plain','cache-control':'no-store'}});
+    if (path === '/privacy') return html('<h1>Privacy</h1><p>The linked device may receive other conversations; the application drops unmatched messages before accessing their bodies. Selected content is processed in request memory and returned to the MCP client, which may retain it. WhatsApp device credentials and OAuth session data are persisted. No content history or logs are intentionally retained by this Worker.</p>');
+    if (path === '/tos') return html('<h1>Limits</h1><p>Experimental unofficial linked-device integration, no sending. WhatsApp may restrict the account. History completeness and media availability are not guaranteed.</p>');
     if (path === '/signout') return new Response(null, { status: 302, headers: { location: '/', 'set-cookie': sessionCookie('', 0) } });
 
     // An MCP client wants in: show who is asking, then send the person to sign in.
@@ -188,10 +180,11 @@ const ownerHandler = {
       if (path === '/pair/code' && request.method === 'POST') {
         const { phone } = (await request.json()) as { phone: string };
         try { return json({ code: await wa.requestPairingCode(phone) }); }
-        catch (e: any) { return json({ error: e?.message ?? 'failed' }, 500); }
+        catch { return json({ error: 'pairing failed' }, 500); }
       }
       if (path === '/pair/finish' && request.method === 'POST') {
         const { req } = (await request.json()) as { req: string };
+        if (!(await wa.isPaired()) || (await wa.linkInfo()).sessionBusy) return json({error:'Pairing not complete'},409);
         return json({ redirectTo: await completeOauth(env, unb64(req), who) });
       }
     }
@@ -215,7 +208,7 @@ const oauth = new OAuthProvider({
   tokenEndpoint: '/token',
   clientRegistrationEndpoint: '/register',
   scopesSupported: ['whatsapp'],
-  refreshTokenTTL: 10 * 365 * 24 * 60 * 60,
+  refreshTokenTTL: 30 * 24 * 60 * 60,
 });
 
 export default {
