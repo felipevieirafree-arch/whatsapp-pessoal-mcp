@@ -6,8 +6,9 @@ import type { Env, McpProps } from './index.js';
 import { unlockedStub } from './auth.js';
 const result=(value:unknown)=>({content:[{type:'text' as const,text:JSON.stringify(value)}]});
 export async function handleMcp(request:Request,env:Env,who:McpProps):Promise<Response>{
+  if (!env.LIVE_OWNER_PASSWORD || who.userId !== 'owner-live-v2') return new Response('Reconnect the isolated app',{status:401,headers:{'Cache-Control':'no-store'}});
   const wa=await unlockedStub(env,who);
-  const server=new McpServer({name:'whatsapp-pessoal-live',version:'0.1.0'},{
+  const server=new McpServer({name:'whatsapp-pessoal-live',version:'0.1.1'},{
     instructions:'Read-only and on demand. No message database. Use exact E.164 number or self and explicit ISO interval; never search other conversations. A response is only what the device delivers now, not proof of complete history. Other queued messages are discarded. No sending or media download.'
   });
   server.registerTool('link_status',{
