@@ -44,6 +44,9 @@ export class WhatsAppStore extends DurableObject<Env> {
   private qr: string | null = null;
   private pairingCode: string | null = null;
   private lastPoll = 0;
+  private pairingPending = false;
+  private pairingDiagnostic = 'not-started';
+  private closeCode: number | null = null;
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     // Avoid issuing schema-write statements on every cold start. Once the free tier's
@@ -112,10 +115,7 @@ export class WhatsAppStore extends DurableObject<Env> {
     } else {
       this.setMeta('canary', b64(vault.seal('ok', 'canary')));
     }
-    const auth = sqliteAuthState(sql, vault, (paired) => {
-      const value = paired ? '1' : '0';
-      if (this.meta('paired') !== value) this.setMeta('paired', value);
-    });
+    const auth = sqliteAuthState(sql, vault);
     this.unlocked = { dek, vault, auth };
   }
 
@@ -124,42 +124,51 @@ export class WhatsAppStore extends DurableObject<Env> {
   // No chat, message, attachment or conversation tables are created.
   private sock: WASocket | null = null;
   private stateInfo() {
-    return { paired: this.auth.isPaired(), messages:0, chats:0, unnamed:0,
+    return { paired: this.isPaired(), messages:0, chats:0, unnamed:0,
       rejected:null, full:false, limits:{messages:0,mb:0}, contact:null };
   }
   pairStatus() {
     this.lastPoll = Date.now();
     let qrSvg: string | null = null;
     if (this.qr) {
-      const q=qrcode(0,'M'); q.addData(this.qr); q.make();
-      qrSvg=q.createSvgTag({cellSize:6,margin:2,scalable:true});
+      try {
+        const q=qrcode(0,'M'); q.addData(this.qr); q.make();
+        qrSvg=q.createSvgTag({cellSize:6,margin:2,scalable:true});
+      } catch { this.pairingDiagnostic='qr-render-failed'; }
     }
-    return {...this.stateInfo(),phase:this.phase,running:Boolean(this.session),progress:null,qrSvg,pairingCode:this.pairingCode};
+    return {...this.stateInfo(),phase:this.phase,running:Boolean(this.session || this.pairingPending),progress:null,qrSvg,pairingCode:this.pairingCode,diagnostic:this.pairingDiagnostic,closeCode:this.closeCode};
   }
   async startPairing() {
     this.lastPoll=Date.now();
-    if (this.auth.isPaired() || this.session) return;
+    if (this.isPaired() || this.session || this.pairingPending) return;
+    this.pairingPending=true;this.phase='connecting';this.pairingDiagnostic='queued';this.closeCode=null;
+    // Start network I/O within the alarm's own request context, not a completed browser RPC.
+    try { await this.ctx.storage.setAlarm(Date.now()+50); }
+    catch { this.pairingPending=false;this.phase='idle';this.pairingDiagnostic='alarm-failed';throw new Error('pairing could not start'); }
+  }
+  async alarm() {
+    if (!this.pairingPending || !this.unlocked || this.isPaired()) {this.pairingPending=false;return;}
+    this.pairingPending=false;this.pairingDiagnostic='opening-socket';
     this.session=this.runSession({pairing:true,maxMs:PAIR_MAX_MS,idleMs:6000})
       .finally(()=>{this.session=null;});
-    // A single alarm keeps the interactive QR session alive; never schedules pulls.
-    await this.ctx.storage.setAlarm(Date.now()+50);
+    await this.session.catch(()=>{this.pairingDiagnostic='session-failed';});
   }
-  async alarm() { await this.session?.catch(()=>{}); }
   async requestPairingCode(phone:string) {
     await this.startPairing();
-    for(let i=0;i<40 && !this.sock;i++) await new Promise(r=>setTimeout(r,250));
-    if(!this.sock) throw new Error('socket did not start');
-    await new Promise(r=>setTimeout(r,1500));
-    this.pairingCode=await this.sock.requestPairingCode(phone.replace(/\D/g,''));
+    for(let i=0;i<100 && !this.qr && (this.session || this.pairingPending);i++) await new Promise(r=>setTimeout(r,250));
+    if(!this.sock || !this.qr) throw new Error('handshake not ready');
+    const digits=phone.replace(/\D/g,'');
+    if(!/^\d{8,15}$/.test(digits)) throw new Error('invalid phone');
+    this.pairingCode=await this.sock.requestPairingCode(digits);
     return this.pairingCode;
   }
   async logout() {
-    if(this.session) throw new Error('session busy');
+    if(this.session || this.pairingPending) throw new Error('session busy');
     // Only local credentials are removed; unlink the device on the phone as well.
-    this.auth.clear();
+    this.auth.clear();this.setMeta('paired','0');
   }
   async destroy() {
-    if(this.session) throw new Error('session busy');
+    if(this.session || this.pairingPending) throw new Error('session busy');
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
     this.unlocked=null;
@@ -167,12 +176,12 @@ export class WhatsAppStore extends DurableObject<Env> {
   }
   linkInfo() {
     const tables=this.ctx.storage.sql.exec<{name:string}>("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").toArray().map(x=>x.name);
-    return {...this.stateInfo(),sessionBusy:Boolean(this.session),tables};
+    return {...this.stateInfo(),sessionBusy:Boolean(this.session || this.pairingPending),tables,diagnostic:this.pairingDiagnostic,closeCode:this.closeCode};
   }
-  debug() { return {phase:this.phase,paired:this.isPaired(),sessionBusy:Boolean(this.session)}; }
+  debug() { return {phase:this.phase,paired:this.isPaired(),sessionBusy:Boolean(this.session || this.pairingPending),diagnostic:this.pairingDiagnostic,closeCode:this.closeCode}; }
   async readLive(input:{target:string;from:string;until:string;limit:number;history:boolean}) {
-    if(!this.auth.isPaired()) throw new Error('not paired');
-    if(this.session) throw new Error('another request is running; retry later');
+    if(!this.isPaired() || !this.auth.isPaired()) throw new Error('not paired');
+    if(this.session || this.pairingPending) throw new Error('another request is running; retry later');
     const me=this.auth.state.creds.me as {id?:string;lid?:string}|undefined;
     const scope=makeScope(input.target,input.from,input.until,input.limit,me??{});
     // The scope exists for this RPC only. No global buffer and no stale-cache fallback.
@@ -185,13 +194,16 @@ export class WhatsAppStore extends DurableObject<Env> {
     this.phase='connecting';this.qr=null;this.pairingCode=null;
     return new Promise(resolve=>{
       let done=false, opened=false, backlogDelivered=false, lastActivity=Date.now(), restarts=0;
+      let everQr=false; let reconnectTimer:ReturnType<typeof setTimeout>|undefined;
+      let saveTail=Promise.resolve();
       let truncated=false, historyState=opts.history?'no-anchor':'not-requested';
       let anchor:any=null, historyStarted=0;
       const rows=new Map<string,Row>();
       let detach:(()=>void)|undefined;
       const finish=(reason:string)=>{
         if(done)return;
-        done=true;clearInterval(timer);
+        done=true;clearInterval(timer);if(reconnectTimer)clearTimeout(reconnectTimer);
+        if(opts.pairing){this.pairingDiagnostic=reason;if(!this.isPaired()){try{this.auth.clear();}catch{this.pairingDiagnostic='credential-reset-failed';}}}
         try{detach?.();}catch{}
         try{this.sock?.end(undefined);}catch{}
         this.sock=null;this.phase='idle';this.qr=null;this.pairingCode=null;
@@ -222,25 +234,36 @@ export class WhatsAppStore extends DurableObject<Env> {
             markOnlineOnConnect:false,generateHighQualityLinkPreview:false,getMessage:async()=>undefined,
           });
           this.sock=sock;
+          // QR and connection events must be handled immediately, independent of history buffering.
+          const connection=(u:any)=>{
+            if(done || this.sock!==sock)return;
+            if(u.qr){this.qr=u.qr;this.phase='qr';everQr=true;this.pairingDiagnostic='qr-ready';}
+            if(u.receivedPendingNotifications){backlogDelivered=true;lastActivity=Date.now();}
+            if(u.connection==='open'){
+              opened=true;this.qr=null;this.phase='syncing';lastActivity=Date.now();
+              if(opts.pairing)this.pairingDiagnostic='socket-open';
+              // requestPairingCode sets creds.me before actual pairing; only an open connection confirms pairing.
+              void saveTail.then(async()=>{if(done || this.sock!==sock)return;await this.auth.saveCreds();if(this.auth.isPaired() && !this.isPaired())this.setMeta('paired','1');}).catch(()=>finish('credential-save-failed'));
+            }
+            if(u.connection==='close'){
+              const raw=u.lastDisconnect?.error?.output?.statusCode;
+              const code=typeof raw==='number' && Number.isInteger(raw) && raw>=100 && raw<=599?raw:null;
+              if(opts.pairing){this.closeCode=code;this.pairingDiagnostic='socket-closed';}
+              this.qr=null;opened=false;backlogDelivered=false;
+              if(code===DisconnectReason.loggedOut){try{this.auth.clear();this.setMeta('paired','0');}catch{}finish('logged-out');return;}
+              if(code===DisconnectReason.connectionReplaced){finish('replaced');return;}
+              if(code===403 || code===405 || code===429 || restarts++>=2){finish('closed');return;}
+              try{detach?.();}catch{}
+              this.sock=null;this.phase='connecting';
+              reconnectTimer=setTimeout(()=>{void saveTail.then(connect).catch(()=>finish('credential-save-failed'));},1500);
+            }
+          };
+          const creds=()=>{if(done || this.sock!==sock)return;saveTail=saveTail.then(()=>this.auth.saveCreds());void saveTail.catch(()=>finish('credential-save-failed'));};
+          sock.ev.on('connection.update',connection);
+          sock.ev.on('creds.update',creds);
           const unprocess=sock.ev.process(async ev=>{
             if(done || this.sock!==sock)return;
             try{
-              if(ev['creds.update'])await this.auth.saveCreds();
-              if(ev['connection.update']){
-                const u=ev['connection.update'];
-                if(u.qr){this.qr=u.qr;this.phase='qr';}
-                if(u.receivedPendingNotifications){backlogDelivered=true;lastActivity=Date.now();}
-                if(u.connection==='open'){opened=true;this.qr=null;this.phase='syncing';lastActivity=Date.now();}
-                if(u.connection==='close'){
-                  const code=(u.lastDisconnect?.error as any)?.output?.statusCode;
-                  if(code===DisconnectReason.loggedOut){this.auth.clear();finish('logged-out');return;}
-                  if(code===DisconnectReason.connectionReplaced){finish('replaced');return;}
-                  if(restarts++>=3){finish('closed');return;}
-                  opened=false;backlogDelivered=false;
-                  try{detach?.();}catch{}
-                  this.sock=null;connect();return;
-                }
-              }
               if(ev['messages.upsert']){
                 lastActivity=Date.now();
                 // During pairing, accept() is never called. During reading, reject out-of-scope envelopes before inspecting text.
@@ -256,15 +279,16 @@ export class WhatsAppStore extends DurableObject<Env> {
               }
             }catch{finish('handler-error');}
           });
-          detach=typeof unprocess==='function'?unprocess:undefined;
+          detach=()=>{if(typeof unprocess==='function')unprocess();sock.ev.off('connection.update',connection);sock.ev.off('creds.update',creds);};
         }catch{finish('connect-error');}
       };
       const timer=setInterval(()=>{
         if(done)return;
         const now=Date.now();
         if(now-started>opts.maxMs){if(historyState==='requested')historyState='no-response';finish('timeout');return;}
-        if(opts.pairing && !this.auth.isPaired() && now-this.lastPoll>PAIR_ABANDON_MS){finish('abandoned');return;}
-        if(!this.auth.isPaired() || !opened)return;
+        if(opts.pairing && !this.isPaired() && !everQr && now-started>45000){finish('qr-timeout');return;}
+        if(opts.pairing && !this.isPaired() && now-this.lastPoll>PAIR_ABANDON_MS){finish('abandoned');return;}
+        if(!this.isPaired() || !opened)return;
         if(opts.pairing){
           if(now-lastActivity>opts.idleMs)finish('pair-complete');
           return;
