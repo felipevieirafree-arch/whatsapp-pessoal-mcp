@@ -76,14 +76,14 @@ export function pairPage(token: string, req: string | null) {
 // No template literals in here on purpose: this is plain browser JS embedded in a TS template string.
 const PAIR_JS = `
 var app = document.getElementById('app');
-var mode = 'qr', view = '', redirecting = false, shownCode = null;
+var mode = 'qr', view = '', redirecting = false, shownCode = null, lastStatus = null, starting = false;
 var tickIcon = '<svg class="tick" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>';
 
 function post(path, body) {
   return fetch(path, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + T }, body: JSON.stringify(body || {}) });
 }
 function get(path) {
-  return fetch(path, { headers: { authorization: 'Bearer ' + T } }).then(function (r) { if (r.status === 401) throw new Error('expired'); return r.json(); });
+  return fetch(path, { cache: 'no-store', headers: { authorization: 'Bearer ' + T } }).then(function (r) { if (r.status === 401) throw new Error('expired'); if (!r.ok) throw new Error('status-' + r.status); return r.json(); });
 }
 function el(id) { return document.getElementById(id); }
 function fmt(n) { return Number(n).toLocaleString(); }
@@ -100,8 +100,10 @@ function qrScreen() {
     '<h1>Link your phone</h1>' +
     '<div class="link"><div class="qr" id="qr"><div class="qr-wait">Connecting to WhatsApp...</div></div>' +
     howto(['Open WhatsApp on your phone', 'Go to Settings, then Linked Devices', 'Tap Link a Device and scan this code']) + '</div>' +
-    '<p class="muted">The code refreshes by itself. <button class="text" id="switch" type="button">Use a phone number instead</button></p>')) return;
+    '<p id="pairDiagnostic" class="muted" role="status"></p>' +
+    '<p class="muted">The code refreshes by itself. <button class="text" id="switch" type="button">Use a phone number instead</button> · <button class="text" id="retry" type="button">Retry connection</button></p>')) return;
   el('switch').onclick = function () { mode = 'code'; shownCode = null; };
+  el('retry').onclick = function () { startPair(); };
 }
 
 function codeScreen() {
@@ -205,20 +207,42 @@ function finish() {
 
 function tick() {
   get('/pair/status').then(function (s) {
+    lastStatus = s;
     if (s.rejected) rejectedScreen(s);
     else if (s.paired && s.running) importScreen(s);
     else if (s.paired) doneScreen(s);
     else {
-      if (mode === 'qr') { qrScreen(); var q = el('qr'); if (q && s.qrSvg) q.innerHTML = s.qrSvg; }
-      else codeScreen();
+      if (mode === 'qr') {
+        qrScreen(); var q = el('qr'); var d = el('pairDiagnostic');
+        if (q && s.qrSvg) q.innerHTML = s.qrSvg;
+        else if (q && q.querySelector('svg')) q.innerHTML = '<div class="qr-wait">Connecting to WhatsApp...</div>';
+        if (d) {
+          var label = s.diagnostic || s.phase || 'unknown';
+          d.textContent = 'Connection: ' + label + (typeof s.closeCode === 'number' ? ' (WhatsApp code ' + s.closeCode + ')' : '') + (!s.running && !s.qrSvg ? '. Use Retry connection.' : '');
+        }
+        var retry = el('retry'); if (retry) retry.disabled = starting || !!s.running;
+      } else codeScreen();
     }
     setTimeout(tick, 1500);
   }).catch(function (e) {
     if (e.message === 'expired') {
       app.innerHTML = '<h1>Session expired</h1><p>Sign in again to continue.</p><a class="button" href="/setup">Sign in</a>';
-    } else { setTimeout(tick, 3000); }
+    } else {
+      if (mode === 'qr') { qrScreen(); var d = el('pairDiagnostic'); if (d) d.textContent = 'Status request failed: ' + e.message + '. Retry connection.'; }
+      setTimeout(tick, 3000);
+    }
   });
 }
-
-post('/pair/start').then(tick);
+function startPair() {
+  if (starting) return;
+  starting = true;
+  var d = el('pairDiagnostic'); if (d) d.textContent = 'Starting connection...';
+  post('/pair/start').then(function(r) {
+    if (r.status === 401) { app.innerHTML = '<h1>Session expired</h1><a class="button" href="/setup">Sign in again</a>'; return; }
+    if (!r.ok) throw new Error('PAIR_START_HTTP_' + r.status);
+  }).catch(function(e) {
+    var d = el('pairDiagnostic'); if (d) d.textContent = 'Pairing start failed: ' + e.message;
+  }).finally(function() { starting = false; });
+}
+qrScreen(); startPair(); tick();
 `;
