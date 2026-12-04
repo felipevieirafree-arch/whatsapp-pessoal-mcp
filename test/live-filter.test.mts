@@ -6,7 +6,7 @@ assert.equal(jid('5511999990000:2@s.whatsapp.net'),'5511999990000@s.whatsapp.net
 assert.equal(select(base,scope)?.text,'synthetic');
 const other={...base,key:{...base.key,remoteJid:'5511999990001@s.whatsapp.net'},get message(){throw new Error('other content read')}};
 assert.equal(select(other,scope),null);
-assert.equal(select({...other,key:{...other.key,remoteJid:'123@g.us',remoteJidAlt:'987654321@lid'}},scope),null);
+assert.equal(select({key:{...other.key,remoteJid:'123@g.us',remoteJidAlt:'987654321@lid'},messageTimestamp:base.messageTimestamp,get message(){throw new Error('group content read')}},scope),null);
 assert.equal(select({...base,messageTimestamp:scope.until/1000},scope),null);
 assert.equal(select({...base,messageTimestamp:scope.from/1000-1},scope),null);
 assert.equal(select({...base,key:{...base.key,remoteJid:'5511999990000@s.whatsapp.net'}},scope)?.text,'synthetic');
