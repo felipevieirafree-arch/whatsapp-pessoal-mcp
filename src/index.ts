@@ -91,7 +91,7 @@ const ownerHandler = {
     const contact = xHandle(env.CONTACT_X);
     const signupLimit = Number(env.SIGNUP_LIMIT) > 0 ? Number(env.SIGNUP_LIMIT) : 0;
 
-    if (path === '/health') return json({service:'whatsapp-pessoal-live',version:'0.1.0',mode:'scoped-ephemeral',configured:single});
+    if (path === '/health') return json({service:'whatsapp-pessoal-live',version:'0.1.1',mode:'scoped-ephemeral',configured:single});
     // Never enable shared signup for this personal installation.
     if (hosted) return plain('Not available','Personal single-owner deployment only.',503);
     // Someone signed in lands on their dashboard. Everyone else gets the front page.
@@ -158,7 +158,8 @@ const ownerHandler = {
       const wa = await unlockedStub(env, who);
       if (path === '/pair/status') return json(await wa.pairStatus());
       if (path === '/pair/start' && request.method === 'POST') {
-        if (!(await wa.isPaired())) await wa.startPairing();
+        try { if (!(await wa.isPaired())) await wa.startPairing(); }
+        catch { return json({ error:'PAIR_START_FAILED' },503); }
         return json({ ok: true });
       }
       if (path === '/pair/relink' && request.method === 'POST') {
@@ -180,7 +181,7 @@ const ownerHandler = {
       if (path === '/pair/code' && request.method === 'POST') {
         const { phone } = (await request.json()) as { phone: string };
         try { return json({ code: await wa.requestPairingCode(phone) }); }
-        catch { return json({ error: 'pairing failed' }, 500); }
+        catch { return json({ error: 'Pairing handshake not ready or rejected. Check the QR status and retry.' }, 503); }
       }
       if (path === '/pair/finish' && request.method === 'POST') {
         const { req } = (await request.json()) as { req: string };
@@ -193,7 +194,7 @@ const ownerHandler = {
     if (path === '/debug') {
       if (!pinOk(request, env)) return new Response('unauthorized', { status: 401 });
       if (url.searchParams.get('u') === 'seats') return json({ taken: await seatRegistry(env).count(), limit: signupLimit });
-      return json(await accountStub(env, url.searchParams.get('u') ?? 'owner').debug());
+      return json(await accountStub(env, url.searchParams.get('u') ?? 'owner-live-v2').debug());
     }
 
     return new Response('Not found', { status: 404 });
