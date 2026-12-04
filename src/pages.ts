@@ -8,7 +8,7 @@ export function messagePage(title: string, text: string, status?: { href: string
 export function consentPage(clientName: string, signInUrl: string) {
   return page('Allow access', `
 <h1>Give ${esc(clientName)} read access?</h1>
-<p>It will be able to search and read your WhatsApp messages, and to save names for phone numbers. It can't send anything.</p>
+<p>It can request one private conversation and interval. No messages are stored by this Worker. Other queued messages may arrive and are discarded. History is not guaranteed. It cannot send messages.</p>
 <a class="button" href="${esc(signInUrl)}">Continue</a>
 <p class="muted" style="margin-top:20px"><a href="/privacy">Privacy policy</a> and <a href="/tos">terms of service</a></p>`);
 }
@@ -133,14 +133,14 @@ function codeScreen() {
 
 function importScreen(s) {
   screen('import',
-    '<h1>Importing your messages</h1>' +
+    '<h1>Finishing linked-device setup</h1>' +
     '<div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100"><div class="bar" id="bar"></div></div>' +
     '<p class="stat" id="count"></p>' +
-    '<p class="muted">You can close this page. The import keeps going in the background.</p>');
+    '<p class="muted">Keep this page open until pairing completes. No message history is imported.</p>');
   var bar = el('bar');
   if (typeof s.progress === 'number') { bar.className = 'bar'; bar.style.width = Math.max(4, s.progress) + '%'; bar.parentNode.setAttribute('aria-valuenow', s.progress); }
   else { bar.className = 'bar wait'; }
-  el('count').textContent = s.messages ? fmt(s.messages) + ' messages from ' + fmt(s.chats) + ' chats' + (typeof s.progress === 'number' ? ' (' + s.progress + '%)' : '') : 'Waiting for WhatsApp to send your history...';
+  el('count').textContent = s.messages ? fmt(s.messages) + ' messages from ' + fmt(s.chats) + ' chats' + (typeof s.progress === 'number' ? ' (' + s.progress + '%)' : '') : 'Waiting for the linked-device session to finish...';
 }
 
 function rejectedScreen(s) {
@@ -156,7 +156,7 @@ function rejectedScreen(s) {
 
 function wireErase() {
   el('erase').onclick = function () {
-    el('relinkRow').innerHTML = '<span>Delete every message and your account? This can\\'t be undone.</span> <button class="primary" id="yes" type="button">Delete everything</button> <button class="text" id="no" type="button">Cancel</button>';
+    el('relinkRow').innerHTML = '<span>Delete this isolated account and its session credentials? This can\\'t be undone.</span> <button class="primary" id="yes" type="button">Delete everything</button> <button class="text" id="no" type="button">Cancel</button>';
     el('no').onclick = function () { view = ''; };
     el('yes').onclick = function () { this.disabled = true; this.textContent = 'Deleting...'; post('/pair/delete').then(function () { location.href = '/signout'; }); };
   };
@@ -182,7 +182,7 @@ function doneScreen(s) {
     if (navigator.clipboard) navigator.clipboard.writeText(cmd).then(function () { done('Copied'); }, function () { done('Select it'); }); else done('Select it');
   };
   el('relink').onclick = function () {
-    el('relinkRow').innerHTML = '<span>Unlink this phone? Your stored messages are kept.</span> <button class="primary" id="yes" type="button">Unlink</button> <button class="text" id="no" type="button">Cancel</button>';
+    el('relinkRow').innerHTML = '<span>Remove local session credentials? Also remove the linked device in WhatsApp settings.</span> <button class="primary" id="yes" type="button">Unlink</button> <button class="text" id="no" type="button">Cancel</button>';
     el('no').onclick = function () { view = ''; };
     el('yes').onclick = function () { this.disabled = true; this.textContent = 'Unlinking...'; post('/pair/relink').then(function () { location.reload(); }); };
   };
@@ -190,7 +190,7 @@ function doneScreen(s) {
 }
 
 function summarize(s) {
-  el('summary').textContent = fmt(s.messages) + ' messages from ' + fmt(s.chats) + ' chats are stored and ready.';
+  el('summary').textContent = 'Device linked. No messages are stored. Use the scoped MCP tool to attempt a live read.';
   el('fullnote').innerHTML = s.full ? 'This account has reached the size limit for this service, so new messages are no longer being added.' + (s.contact ? ' Message <a href="https://x.com/' + s.contact + '" rel="noopener">@' + s.contact + '</a> on X.' : '') : '';
   el('unnamed').textContent = s.unnamed ? fmt(s.unnamed) + ' chats are known only by phone number. Ask your agent to find their names in your contacts.' : '';
 }
